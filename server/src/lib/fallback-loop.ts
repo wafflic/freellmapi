@@ -27,6 +27,8 @@ import {
   formatResetEta,
   formatPausedKeysMessage,
   isProviderMomentAttributionEnabled,
+  getModelSuccessRate,
+  recordLiveSuccessRateOutcome,
 } from '../services/router.js';
 import { safeHeaderValue } from './header-value.js';
 import { logVisionBlocked } from './vision-gate.js';
@@ -84,6 +86,13 @@ import { withKeyProxy, withModelEgress } from './proxy.js';
 import { runWithUpstreamWatch, type UpstreamStreamWatch } from './upstream-watch.js';
 import { getEndpointTimeBudgetMs } from './ttfb-budget.js';
 import { learnOutputCapFromError, learnedOutputCap } from './output-cap.js';
+import {
+  claimHalfOpenTrial,
+  releaseHalfOpenTrial,
+  isFailfastFailure,
+  recordFailfastFailure,
+  recordFailfastSuccess,
+} from '../services/failfast-cooldown.js';
 
 // Every surface caps failover hops at the same number.
 export const FALLBACK_MAX_RETRIES = 20;
@@ -627,6 +636,13 @@ export function recordRetryableFailure(route: RouteResult, err: any, state: Fall
     }
   }
   state.skipKeys.add(`${route.platform}:${route.modelId}:${route.keyId}`);
+  if (isFailfastFailure(err)) {
+    state.skipModels.add(route.modelDbId);
+    recordLiveSuccessRateOutcome(route.platform, route.modelId, false, route.endpointScope);
+    recordFailfastFailure(route.platform, route.modelId, err, {
+      successRate: getModelSuccessRate(route.platform, route.modelId, route.endpointScope),
+    });
+  }
   // #788: provider-level failures (5xx / timeout / transport / degraded) mean
   // the PROVIDER is sick, not this key — every key AND every model of that
   // platform would fail identically. Rule out the whole platform for this
@@ -868,6 +884,7 @@ export function recordUpstreamSuccess(route: RouteResult, rateLimitTokens: numbe
   recordRequest(route.platform, route.modelId, route.keyId);
   recordTokens(route.platform, route.modelId, route.keyId, rateLimitTokens);
   recordSuccess(route.modelDbId);
+  recordFailfastSuccess(route.platform, route.modelId);
   // A served request proves the model+key can complete: the empty-completion
   // streak (#751) starts over.
   emptyCompletionStreaks.delete(`${route.platform}:${route.modelId}:${route.keyId}`);
@@ -1698,6 +1715,9 @@ export interface FallbackHooks {
   /** Trace + log a per-attempt failure (per-surface scope + logRequest args). */
   logFailure(route: RouteResult, err: any, attempt: number): void;
 
+  /** Optional hook called immediately on a failfast model failure (e.g. to clear sticky session). */
+  onModelFail?: (route: RouteResult, err: any) => void;
+
   /** Render a non-retryable provider error (per-surface body/status). `attempt`
    *  is the failing attempt's index = the number of prior fallback hops. */
   onFatal(route: RouteResult, err: any, attempt: number): void;
@@ -1868,6 +1888,8 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
       return;
     }
 
+    const claimedTrial = claimHalfOpenTrial(route.platform, route.modelId);
+    let trialSettled = false;
     let hedgeTimer: NodeJS.Timeout | undefined;
     let silentTimer: NodeJS.Timeout | undefined;
     let silentCapFired = false;
@@ -2051,7 +2073,9 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
           { status: 504 },
         );
         hooks.logFailure(route, stallErr, attempt);
+        trialSettled = true;
         recordRetryableFailure(route, stallErr, hooks.state);
+        hooks.onModelFail?.(route, stallErr);
         attempts.push({ platform: route.platform, modelId: route.modelId, keyOrdinal: keyOrdinal(route), errorClass: 'timeout' });
         traceAttempt('timeout', stallErr);
         lastError = stallErr;
@@ -2086,8 +2110,10 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
         if (stopIfBreakerTripped()) return;
         continue;
       }
-      if (isRetryableError(err)) {
+      if (isRetryableError(err) || isFailfastFailure(err)) {
+        trialSettled = true;
         const exempt = recordRetryableFailure(route, err, hooks.state);
+        if (isFailfastFailure(err)) hooks.onModelFail?.(route, err);
         // An in-band provider error that arrives only after the attempt has
         // silently consumed most of the operator's whole budget (#1218 Gap 3:
         // nvidia ran 140.7s before surfacing "Service temporarily overloaded",
@@ -2147,9 +2173,15 @@ async function runFallbackLoopAttempts(hooks: FallbackHooks, trace: RequestTrace
     // Terminal attempt: 'done' produced the response; 'committed' means the
     // stream had already flushed bytes when the attempt ended (mid-stream
     // error or pre-commit disconnect) — the parent row carries the specifics.
+    if (outcome === 'done') {
+      trialSettled = true;
+      recordLiveSuccessRateOutcome(route.platform, route.modelId, true, route.endpointScope);
+      recordFailfastSuccess(route.platform, route.modelId);
+    }
     traceAttempt(outcome === 'done' ? 'ok' : 'committed');
     return;
     } finally {
+      if (claimedTrial && !trialSettled) releaseHalfOpenTrial(route.platform, route.modelId);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       if (silentTimer) clearTimeout(silentTimer);
       route.release?.();

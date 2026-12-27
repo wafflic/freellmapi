@@ -1071,17 +1071,17 @@ describe('runFallbackLoop: routing-exhaustion diagnostics belong to the loop', (
 });
 
 describe('retryable quota errors with token counts', () => {
-  it('does not skip models or their platform because a count contains 404', () => {
+  it('skips the failing model on 429 failfast without skipping its platform because a count contains 404', () => {
     const state = newFallbackState();
     const routes = [fakeRoute(), fakeRoute(), fakeRoute()];
     for (const route of routes) {
       recordRetryableFailure(route, Object.assign(new Error('Rate limit: requested 14041 tokens'), { status: 429 }), state);
-      expect(state.skipModels.has(route.modelDbId)).toBe(false);
+      expect(state.skipModels.has(route.modelDbId)).toBe(true);
     }
     expect(state.skipPlatforms.has('fake')).toBe(false);
   });
 
-  it('classifies Groq 429 with Used 4030 as rate_limited and skips only the key, not the model', () => {
+  it('classifies Groq 429 with Used 4030 as rate_limited and failfast-skips both key and model', () => {
     const state = newFallbackState();
     const route = fakeRoute({ platform: 'groq', modelId: 'openai/gpt-oss-120b', modelDbId: 42, keyId: 7 });
     const err = Object.assign(
@@ -1093,7 +1093,7 @@ describe('retryable quota errors with token counts', () => {
     expect(cooldownDecisionForError(route, err).source).not.toBe('tier');
 
     recordRetryableFailure(route, err, state);
-    expect(state.skipModels.has(route.modelDbId)).toBe(false);
+    expect(state.skipModels.has(route.modelDbId)).toBe(true);
     expect(state.skipKeys.has(`${route.platform}:${route.modelId}:${route.keyId}`)).toBe(true);
   });
 });

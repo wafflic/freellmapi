@@ -51,6 +51,7 @@ import { claudeFamilyDiscoveryEntries, resolveListedClaudeAlias } from '../servi
 import { compressRequest, formatCompressionHeader } from '../services/compression/pipeline.js';
 import { applyDecisionRouting, routingStrategyHeader } from '../services/routing-decision.js';
 import { startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
+import { FAILFAST_MAX_ATTEMPTS } from '../services/failfast-cooldown.js';
 
 export const proxyRouter = Router();
 
@@ -349,6 +350,11 @@ export function setStickyModel(messages: ChatMessage[], modelDbId: number, sessi
       }
     }
   }
+}
+
+export function clearStickyModel(messages: ChatMessage[], sessionIdHeader?: string, strategyKey?: string) {
+  const key = getSessionKey(messages, sessionIdHeader, strategyKey);
+  if (key) stickySessionMap.delete(key);
 }
 
 // OpenAI-compatible /models endpoint (used by Hermes for metadata) 
@@ -2754,7 +2760,7 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
   if (routingPick && !res.headersSent) res.setHeader('X-FreeLLM-Routing-Strategy', routingStrategyHeader(routingPick));
 
   await runFallbackLoop({
-    maxRetries: MAX_RETRIES,
+    maxRetries: FAILFAST_MAX_ATTEMPTS,
     state,
     attemptLog,
     requireVision: hasImage,
@@ -2763,6 +2769,10 @@ proxyRouter.post('/chat/completions', async (req: Request, res: Response) => {
     clientGone: () => clientGone,
     abortInFlight: () => { hedgeAbort.abort(newHedgeAbortError()); hedgeAbort = new AbortController(); },
     streaming: stream === true,
+    onModelFail: (failedRoute) => {
+      if (failedRoute.modelDbId === preferredModel) preferredModel = undefined;
+      clearStickyModel(sessionMessages, sessionIdHeader, stickyStrategyKey);
+    },
     route: () => {
       // When a handoff could fire this turn, pad the token estimate so the router's
       // context-window and TPM checks account for the extra system message overhead.
