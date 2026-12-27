@@ -28,6 +28,12 @@ Aggregate free tiers from dozens of providers, plus custom OpenAI-compatible cha
 
 ![FreeLLMAPI dashboard — Models page with the monthly token budget](repo-assets/github-hero.png)
 
+> **Fork Changes:**
+> - **Failfast circuit breaker:** Immediate failover on first 429/5xx/timeout/empty/malformed failure with escalating half-open cooldowns (60s → 5m → 15m), scaled by live success rate.
+> - **Success-based routing & 2-axis scoring:** Added `success-based` routing mode (100% live success rate) and simplified routing to **Success Rate** + **Intelligence** (removed `speed` / `fastest`).
+> - **Artificial Analysis Intelligence Index:** Optional live sync via `ARTIFICIAL_ANALYSIS_API_KEY` (24h cache) with verified fallback scores and clearly marked amber `~` tier estimates for unrated models.
+> - *Known note:* Legacy `router-bandit.test.ts` and `routing-decision.test.ts` still assert on the removed `speed` / `fastest` axis.
+
 
 Your router updates its own model catalog from a signed feed: new free models, quota changes, and compatibility fixes land without a `git pull`. Free installs get the monthly snapshot, so a model reaches them 30 days after it joins the live feed; premium routers get it the same day.
 **[Go live at freellmapi.co](https://freellmapi.co/?utm_source=github&utm_medium=readme&utm_campaign=premium&utm_content=readme_top#pricing)** ($19/yr, cancel anytime).

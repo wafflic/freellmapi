@@ -630,11 +630,8 @@ export async function probeEndpointModel(
     const reason = isAbortLikeError(err) ? 'timed out' : ((err as Error)?.message ?? 'unknown error');
     throw new ModelDiscoveryError(502, `Probe request to ${modelId} failed: ${reason}`);
   }
-  // Stop the clock HERE. `latencyMs` is the endpoint's per-request round trip
-  // — it feeds the bandit's speed axis and the operator's toast — so it must
-  // measure the ping alone. Reading it after the capability probes below would
-  // report the sum of three round trips and make every probed endpoint look
-  // roughly three times slower than it is.
+  // Stop the clock HERE so `latencyMs` measures the ping alone rather than
+  // including the capability probes below.
   const latencyMs = Date.now() - startedAt;
 
   // Phase 1 (#874): the ping only proved the key works and the model answers.

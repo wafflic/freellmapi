@@ -20,16 +20,16 @@ import {
   modelWindowUsedFraction,
 } from './ratelimit.js';
 import {
-  BANDIT_PRESETS, DEFAULT_STRATEGY, type PresetStrategy, type RoutingStrategy, type RoutingWeights,
+  BANDIT_PRESETS, DEFAULT_STRATEGY, SUCCESS_BASED_WEIGHTS, type PresetStrategy, type RoutingStrategy, type RoutingWeights,
   type KeySelectionStrategy,
   reliabilityPosterior, expectedReliability, sampleBeta,
-  speedScore, intelligenceScore, intelligenceComposite, headroomFactor, rateWindowHeadroomFactor,
+  headroomFactor, rateWindowHeadroomFactor,
   rateLimitFactor, combineScore,
   peakAdjustedWeights, taskAdjustedWeights, TASK_WEIGHT_SHARE, isValidPeakHour, isValidTimezone,
   DEFAULT_PEAK_HOURS, type PeakHoursConfig,
-  observedSpeedRank, TIMEOUT_LATENCY_CAP_MS,
   type HeadroomThresholds,
 } from './scoring.js';
+import { resolveIntelligenceRating, type IntelligenceSource } from './intelligence-index.js';
 import { TIMEOUT_ERROR_MARKERS, isProviderMomentFailure, isKeyScopedFailure } from '../lib/error-classify.js';
 import { checkMonthlyBudget, reserveMonthlyBudget } from './key-budget.js';
 import { cloudflareNeuronsAvailable } from './cloudflare-neurons.js';
@@ -47,6 +47,7 @@ import { modelStatsKey, endpointScopeForBaseUrl } from '../lib/endpoint-scope.js
 import { isToolBenched } from '../lib/tool-capability.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
 import { getKeyQuotaHeadroom, inferQuotaPoolKey } from './provider-quota.js';
+import { isFailfastCoolingDown } from './failfast-cooldown.js';
 import type { BaseProvider } from '../providers/base.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import type { Db } from '../db/types.js';
@@ -639,7 +640,7 @@ export const EXPLORE_CHANCE = 0.1;
 /** A model counts as "has data" once its decay-weighted success+failure
  *  pseudo-count reaches this many samples. */
 export const EXPLORE_MIN_SAMPLES = 5;
-const VALID_STRATEGIES: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom', 'decision'];
+const VALID_STRATEGIES: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'reliable', 'success-based', 'custom', 'decision'];
 
 export function getRoutingStrategy(): RoutingStrategy {
   const raw = getSetting(STRATEGY_KEY);
@@ -740,12 +741,15 @@ export function getCustomWeights(): RoutingWeights {
   const raw = getSetting(CUSTOM_WEIGHTS_KEY);
   if (raw) {
     try {
-      const w = JSON.parse(raw) as RoutingWeights;
+      const w = JSON.parse(raw) as Partial<RoutingWeights>;
+      const rel = w.reliability ?? 0;
+      const intel = w.intelligence ?? 0;
       if (
-        [w.reliability, w.speed, w.intelligence].every(v => Number.isFinite(v) && v >= 0) &&
-        w.reliability + w.speed + w.intelligence > 0
+        Number.isFinite(rel) && rel >= 0 &&
+        Number.isFinite(intel) && intel >= 0 &&
+        rel + intel > 0
       ) {
-        return { reliability: w.reliability, speed: w.speed, intelligence: w.intelligence };
+        return { reliability: rel, intelligence: intel };
       }
     } catch { /* corrupt setting → fall through to default */ }
   }
@@ -753,17 +757,16 @@ export function getCustomWeights(): RoutingWeights {
 }
 
 export function setCustomWeights(weights: RoutingWeights): void {
-  const { reliability, speed, intelligence } = weights;
-  if (![reliability, speed, intelligence].every(v => Number.isFinite(v) && v >= 0)) {
+  const { reliability, intelligence } = weights;
+  if (![reliability, intelligence].every(v => Number.isFinite(v) && v >= 0)) {
     throw new Error('Custom weights must be non-negative numbers');
   }
-  const sum = reliability + speed + intelligence;
+  const sum = reliability + intelligence;
   if (sum <= 0) {
     throw new Error('Custom weights must not all be zero');
   }
   setSetting(CUSTOM_WEIGHTS_KEY, JSON.stringify({
     reliability: reliability / sum,
-    speed: speed / sum,
     intelligence: intelligence / sum,
   }));
 }
@@ -880,6 +883,7 @@ export function setCommunityPriors(priors: CommunityPriorMap): number {
  *  priority/custom are the operator's explicit choice and are never rewritten. */
 function weightsWithPeak(strategy: RoutingStrategy): { weights: RoutingWeights | null; adjusted: boolean } {
   if (strategy === 'priority') return { weights: null, adjusted: false };
+  if (strategy === 'success-based') return { weights: SUCCESS_BASED_WEIGHTS, adjusted: false };
   if (strategy === 'custom') return { weights: getCustomWeights(), adjusted: false };
   // 'decision' outside a picked request (display, fusion, background) scores
   // as Balanced, the same preset an unsure or unavailable decision falls to.
@@ -951,6 +955,45 @@ let statsCache: Map<string, ModelStats> | null = null;
 let keyStatsCache: Map<string, KeyStats> | null = null; // "platform:model_id:key_id"
 let statsCacheTime = 0;
 
+/**
+ * Live decay-weighted expected success rate [0, 1] for a provider:model pair,
+ * reusing the existing stats cache (Beta posterior with uniform prior).
+ * Returns 0.5 when no observations exist yet or the DB is unavailable.
+ */
+export function getModelSuccessRate(provider: string, modelId: string, endpointScope = ''): number {
+  try {
+    refreshStatsCache(getDb());
+    const key = modelStatsKey(provider, modelId, endpointScope);
+    const stats = statsCache?.get(key);
+    if (!stats) return 0.5;
+    return expectedReliability(stats.successes, stats.failures, getCommunityPrior(provider, modelId, endpointScope));
+  } catch {
+    return 0.5;
+  }
+}
+
+/**
+ * Immediately update the in-memory stats cache after a request completes or
+ * fails so 'success-based' routing and cooldown scaling react live without
+ * waiting for the 60s DB stats refresh.
+ */
+export function recordLiveSuccessRateOutcome(
+  provider: string,
+  modelId: string,
+  succeeded: boolean,
+  endpointScope = '',
+): void {
+  if (!statsCache) return;
+  const key = modelStatsKey(provider, modelId, endpointScope);
+  let stats = statsCache.get(key);
+  if (!stats) {
+    stats = { successes: 0, failures: 0, tokPerSec: 0, avgTtfbMs: null, monthlyUsedTokens: 0, speedSamples: 0 };
+    statsCache.set(key, stats);
+  }
+  if (succeeded) stats.successes += 1;
+  else stats.failures += 1;
+}
+
 function decayWeight(ageDays: number): number {
   return Math.pow(0.5, Math.max(0, ageDays) / HALF_LIFE_DAYS);
 }
@@ -963,6 +1006,7 @@ function decayWeight(ageDays: number): number {
 // vanished client says nothing about the model's reliability or speed. The
 // markers are hard-coded lowercase identifiers from our own source, never
 // user input, so interpolating them into the LIKE list is safe.
+const TIMEOUT_LATENCY_CAP_MS = 120_000;
 const IS_TIMEOUT_SQL = `(status != 'success' AND (${
   TIMEOUT_ERROR_MARKERS.map(m => `LOWER(COALESCE(error, '')) LIKE '%${m}%'`).join(' OR ')
 }))`;
@@ -1110,85 +1154,15 @@ export function refreshStatsCache(db: Db, force = false): void {
     });
   }
 
+  // Observed speed_rank writeback removed with the speed category.
   statsCache = next;
   keyStatsCache = nextKeys;
   statsCacheTime = Date.now();
-
-  // Natural tail of a recompute: fold what we just measured back into
-  // models.speed_rank (#619). Never allowed to break routing — the caches above
-  // are already published, and a failed write just means the column keeps its
-  // previous value until the next pass.
-  if (Date.now() - speedRankWriteTime >= SPEED_RANK_WRITE_INTERVAL_MS) {
-    speedRankWriteTime = Date.now();
-    try {
-      writeObservedSpeedRanks(db);
-    } catch (e) {
-      console.error('Failed to write observed speed ranks:', e);
-    }
-  }
 }
 
-// ── Observed speed_rank writeback (#619) ────────────────────────────────────
-// models.speed_rank is the catalog's hand-assigned speed ordering and drives
-// the dashboard's sort-by-speed preset. It was only ever WRITTEN by the seed
-// migrations, catalog sync, and an explicit user override — never by anything
-// that had actually watched the model run, so a relay model that hangs on half
-// its calls kept whatever rank the catalog guessed for it forever.
-//
-// This folds the live speed axis back into the column, under three rules:
-//   - a model needs SPEED_RANK_MIN_SAMPLES decay-weighted speed-bearing
-//     requests (successes + timeouts) before we claim to know anything; below
-//     that it keeps its catalog value;
-//   - a user-set speed_rank override always wins — we skip those models
-//     entirely rather than fight applyModelOverrides for the column;
-//   - the UPDATE is guarded on the value actually changing, so a steady system
-//     writes nothing at all.
-//
-// A catalog sync re-stamps speed_rank from the catalog; the next pass simply
-// re-derives the observed value, which is why this is a periodic write rather
-// than a one-shot migration.
 export const SPEED_RANK_MIN_SAMPLES = 20;
-const SPEED_RANK_WRITE_INTERVAL_MS = 10 * 60 * 1000;
-let speedRankWriteTime = 0;
-
-/** Test hook: forget when the last writeback ran so the next refresh does one. */
-export function resetSpeedRankWriteback(): void {
-  speedRankWriteTime = 0;
-}
-
-/**
- * Write an observed speed rank for every model with enough recent samples and
- * no user-set speed_rank override. Returns how many rows actually changed.
- * Reads the stats cache as-is — callers refresh it first (refreshStatsCache
- * calls this from its own tail).
- */
-export function writeObservedSpeedRanks(db: Db): number {
-  if (!statsCache || statsCache.size === 0) return 0;
-
-  const pinned = modelsWithOverriddenField(db, 'speedRank');
-  const rows = db.prepare('SELECT id, platform, model_id, speed_rank, endpoint_scope FROM models')
-    .all() as { id: number; platform: string; model_id: string; speed_rank: number; endpoint_scope: string }[];
-
-  const update = db.prepare('UPDATE models SET speed_rank = ? WHERE id = ?');
-  let written = 0;
-  const tx = db.transaction(() => {
-    for (const row of rows) {
-      // Overrides are keyed (platform, model_id) — they only exist for
-      // catalog-managed rows, which are never endpoint-scoped — while the
-      // measured stats are per endpoint, so each relay's copy gets its own
-      // observed rank instead of one shared number (#651).
-      if (pinned.has(`${row.platform}:${row.model_id}`)) continue;
-      const stats = statsCache!.get(modelStatsKey(row.platform, row.model_id, row.endpoint_scope));
-      if (!stats || stats.speedSamples < SPEED_RANK_MIN_SAMPLES) continue;
-      const rank = observedSpeedRank(speedScore(stats.tokPerSec, stats.avgTtfbMs));
-      if (rank === row.speed_rank) continue;
-      update.run(rank, row.id);
-      written++;
-    }
-  });
-  tx();
-  return written;
-}
+export function resetSpeedRankWriteback(): void { /* no-op: speed category removed */ }
+export function writeObservedSpeedRanks(_db: Db): number { return 0; }
 
 // Composite intelligence (tier-first, rank-as-tiebreaker) lives in scoring.ts
 // so the seeding path can reason about the same tier ladder the router scores
@@ -1197,7 +1171,7 @@ export function writeObservedSpeedRanks(db: Db): number {
 // Per-model axis values + the final score. `sampled` chooses Thompson sampling
 // (for routing) vs. the expected value (for a stable dashboard display).
 interface ScoredEntry {
-  axes: { reliability: number; speed: number; intelligence: number };
+  axes: { reliability: number; intelligence: number; intelligenceIndex: number; intelligenceSource: IntelligenceSource };
   headroom: number;
   rateLimit: number;
   score: number;
@@ -1230,8 +1204,6 @@ let keyCountsCache: { db: Db; at: number; map: Map<string, number> } | null = nu
 function scoreChainEntry(
   entry: ChainRow,
   weights: RoutingWeights,
-  intelMin: number,
-  intelMax: number,
   sampled: boolean,
   keyCounts: Map<string, number>,
   headroomCfg: HeadroomThresholds,
@@ -1249,27 +1221,17 @@ function scoreChainEntry(
     reliability = expectedReliability(successes, failures, community);
   }
 
-  const speed = speedScore(stats?.tokPerSec ?? 0, stats?.avgTtfbMs ?? null);
-  const intelligence = intelligenceScore(
-    intelligenceComposite(entry.size_label, entry.intelligence_rank), intelMin, intelMax,
-  );
+  const intelRating = resolveIntelligenceRating(entry.model_id, entry.size_label);
+  const intelligenceIndex = intelRating.score;
+  const intelligenceSource = intelRating.source;
+  const intelligence = Math.min(1, Math.max(0, intelligenceIndex / 100));
 
   // Scale the per-key monthly budget by the usable key count for this platform,
   // matching the pooled `monthlyUsedTokens` aggregate (#456). Math.max(1, …) so a
   // model whose platform currently has no usable key isn't handed a 0 budget.
   const budget = parseBudget(entry.monthly_token_budget) * Math.max(1, keyCounts.get(entry.platform) ?? 1);
-  // Tunable headroom thresholds (#899): persisted overrides for when demotion
-  // starts and its floor; absent settings keep the scoring.ts defaults. Read
-  // ONCE per chain by the caller, not per entry — getSetting is an uncached
-  // SELECT, so reading it here cost two extra SQLite round-trips per model per
-  // request, the same reason `weights` and `keyCounts` are hoisted.
   const monthlyHeadroom = headroomFactor(stats?.monthlyUsedTokens ?? 0, budget, headroomCfg);
 
-  // The same guardrail, driven by live rpm/rpd/tpm/tpd utilization instead of
-  // the monthly budget (#899). Most free tiers publish a daily request or token
-  // cap and no monthly figure at all, so without this a model sits at score #1
-  // until the request that finally 429s it. Reads a snapshot memoised inside
-  // ratelimit.ts, so this costs no query per model per request.
   const windowHeadroom = rateWindowHeadroomFactor(
     modelWindowUsedFraction(
       { platform: entry.platform, modelId: entry.model_id, keyId: entry.key_id },
@@ -1278,22 +1240,14 @@ function scoreChainEntry(
     headroomCfg,
   );
 
-  // The WORSE of the two, not their product: both express the same "this model
-  // is close to burning out" opinion on different meters, and multiplying them
-  // would push a model that is low on both to floor², below the floor the
-  // operator configured. Taking the binding constraint keeps the floor meaning
-  // what it says — the same rule getKeyQuotaHeadroom applies across metrics.
   const headroom = Math.min(monthlyHeadroom, windowHeadroom);
   const rl = rateLimitFactor(getPenalty(entry.model_db_id));
 
-  // Per-model env overrides (#738) scale the final score so a slow or
-  // poor-quality model is demoted without being disabled outright — a manual
-  // 'priority' chain can still select it.
   const score = applyModelWeightOverride(
-    combineScore({ reliability, speed, intelligence, headroom, rateLimit: rl }, weights),
+    combineScore({ reliability, intelligence, headroom, rateLimit: rl }, weights),
     entry.model_id,
   );
-  return { axes: { reliability, speed, intelligence }, headroom, rateLimit: rl, score };
+  return { axes: { reliability, intelligence, intelligenceIndex, intelligenceSource }, headroom, rateLimit: rl, score };
 }
 
 /**
@@ -1396,14 +1350,11 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
   // Reliability floor: drop chronically-failing models before scoring (#filter).
   chain = applyReliabilityFloor(chain);
 
-  const composites = chain.map(e => intelligenceComposite(e.size_label, e.intelligence_rank));
-  const intelMin = composites.length ? Math.min(...composites) : 0;
-  const intelMax = composites.length ? Math.max(...composites) : 0;
   const keyCounts = usableKeyCountsByPlatform(getDb());
   const headroomCfg = getHeadroomThresholds();
 
   return chain
-    .map(e => ({ e, s: scoreChainEntry(e, weights, intelMin, intelMax, sampled, keyCounts, headroomCfg).score }))
+    .map(e => ({ e, s: scoreChainEntry(e, weights, sampled, keyCounts, headroomCfg).score }))
     // Higher score first WITHIN a tier; manual priority breaks ties so the chain
     // still matters.
     .sort((a, b) => tier(a.e) - tier(b.e) || b.s - a.s || a.e.priority - b.e.priority)
@@ -1413,7 +1364,7 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
 export interface ResolvedChain {
   chain: ChainRow[];
   strategyKey: string;
-  /** Set for the global-sort aliases (`auto:smart`, `auto:fast`, …): the
+  /** Set for the global-sort aliases (`auto:smart`, `auto:reliable`, …): the
    *  preset their axis maps to. routeRequest re-orders whatever chain it is
    *  handed under the GLOBAL strategy, which silently threw the alias's
    *  ordering away (#1628) — callers must pass this through so the request is
@@ -1424,20 +1375,13 @@ export interface ResolvedChain {
 
 const GLOBAL_SORT_ALIASES: Record<string, string> = {
   smart: 'smart', smartest: 'smart', intelligence: 'smart',
-  fast: 'fast', fastest: 'fast', speed: 'fast',
   cheap: 'cheap', cheapest: 'cheap', price: 'cheap', budget: 'cheap',
   reliable: 'reliable', reliability: 'reliable',
   balanced: 'balanced',
 };
 
-/** The routing preset each global-sort axis stands for. Shared by the chain
- *  sort in getChainByGlobalSort and by ResolvedChain.strategyOverride, so the
- *  order the alias resolves to and the order routeRequest re-sorts with can
- *  never drift apart. `auto:cheap` is budget-leaning but keeps the balanced
- *  blend — everything in this pool is already free (see the API docs). */
 const GLOBAL_AXIS_STRATEGY: Record<string, PresetStrategy> = {
   smart: 'smartest',
-  fast: 'fastest',
   cheap: 'balanced',
   reliable: 'reliable',
   balanced: 'balanced',
@@ -1625,17 +1569,9 @@ export function resolveRoutingChain(modelString: string | undefined): ResolvedCh
   return { chain, strategyKey: `auto:${suffix}` };
 }
 
-// Weights for the in-model key score (#580). Reliability dominates: the point
-// of per-key stats is catching a credential that FAILS (expired, drained,
-// region-blocked); speed differences between keys of the same platform+model
-// are second-order (account-tier throttling) but still worth a nudge.
-const KEY_SCORE_WEIGHTS = { reliability: 0.75, speed: 0.25 };
-
 /**
- * Order a model's candidate keys by a Thompson-sampled per-key score, mirroring
- * orderChain's bandit: reliability is a fresh draw from each key's Beta
- * posterior (so exploration is automatic and proportional to uncertainty — a
- * key with no data samples from the uniform prior and still gets traffic),
+ * Order a model's candidate keys by a Thompson-sampled per-key success-rate score,
+ * mirroring orderChain's bandit.
  * speed is deterministic. Returns null when NO key has recorded data, telling
  * the caller to keep the legacy round-robin rotation (no signal → no ranking).
  */
@@ -1651,8 +1587,7 @@ function orderKeysByScore(entry: ChainRow, keys: KeyRow[]): KeyRow[] | null {
       const stats = keyStatsCache!.get(prefix + k.id);
       const { alpha, beta } = reliabilityPosterior(stats?.successes ?? 0, stats?.failures ?? 0, community);
       const rel = sampleBeta(alpha, beta);
-      const spd = speedScore(stats?.tokPerSec ?? 0, stats?.avgTtfbMs ?? null);
-      return { k, s: KEY_SCORE_WEIGHTS.reliability * rel + KEY_SCORE_WEIGHTS.speed * spd };
+      return { k, s: rel };
     })
     .sort((a, b) => b.s - a.s || a.k.id - b.k.id)
     .map(x => x.k);
@@ -2625,6 +2560,9 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // burning one hop per key. Request-scoped; nothing is benched by this.
     if (skipPlatforms?.has(entry.platform)) { diag.push(`${label}: provider ruled out earlier this request`); continue; }
 
+    // Failfast circuit breaker: skip models still cooling down (or with an active half-open trial).
+    if (isFailfastCoolingDown(entry.platform, entry.model_id)) { diag.push(`${label}: failfast cooldown`); continue; }
+
     // Vision requests skip text-only models — including a sticky/preferred one,
     // which is correct: don't pin an image turn to a model that can't see it.
     if (requireVision && !entry.supports_vision) { diag.push(`${label}: no vision support`); continue; }
@@ -2706,8 +2644,9 @@ export interface RoutingScore {
   displayName: string;
   enabled: boolean;
   reliability: number;
-  speed: number;
   intelligence: number;
+  intelligenceIndex: number;
+  intelligenceSource: IntelligenceSource;
   headroom: number;
   rateLimit: number;
   score: number;
@@ -2745,14 +2684,11 @@ export function getRoutingScores(): { strategy: RoutingStrategy; keySelectionStr
   // For display we score under 'balanced' weights when in priority mode, so the
   // table still shows a meaningful ranking even with the bandit turned off.
   const weights = weightsFor(strategy) ?? BANDIT_PRESETS.balanced;
-  const composites = chain.map(e => intelligenceComposite(e.size_label, e.intelligence_rank));
-  const intelMin = composites.length ? Math.min(...composites) : 0;
-  const intelMax = composites.length ? Math.max(...composites) : 0;
   const keyCounts = usableKeyCountsByPlatform(db);
   const headroomCfg = getHeadroomThresholds();
 
   const scores: RoutingScore[] = chain.map(entry => {
-    const scored = scoreChainEntry(entry, weights, intelMin, intelMax, false, keyCounts, headroomCfg);
+    const scored = scoreChainEntry(entry, weights, false, keyCounts, headroomCfg);
     const stats = statsCache?.get(modelStatsKey(entry.platform, entry.model_id, entry.endpoint_scope));
     return {
       modelDbId: entry.model_db_id,
@@ -2761,8 +2697,9 @@ export function getRoutingScores(): { strategy: RoutingStrategy; keySelectionStr
       displayName: entry.display_name,
       enabled: entry.enabled === 1,
       reliability: scored.axes.reliability,
-      speed: scored.axes.speed,
       intelligence: scored.axes.intelligence,
+      intelligenceIndex: scored.axes.intelligenceIndex,
+      intelligenceSource: scored.axes.intelligenceSource,
       headroom: scored.headroom,
       rateLimit: scored.rateLimit,
       score: scored.score,

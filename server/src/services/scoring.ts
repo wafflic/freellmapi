@@ -1,11 +1,8 @@
 // ── Bandit routing score ────────────────────────────────────────────────────
 //
-// A redesign of the analytics-driven router. Instead of summing a pile of
-// hand-tuned, dimensionally-incompatible bonuses (a probability + a raw latency
-// term + an intelligence term, each hand-capped to keep orderings sane), every
-// signal here is normalized to [0, 1] and combined as a CONVEX COMBINATION:
+// Two normalized [0, 1] axes combined as a CONVEX COMBINATION:
 //
-//   base = w_rel·reliability + w_speed·speed + w_intel·intelligence
+//   base = w_rel·successRate + w_intel·intelligence
 //          (weights are a preset that sums to 1, so base ∈ [0, 1])
 //
 // Two always-on GUARDRAILS then multiply the base — they never reorder good
@@ -16,47 +13,43 @@
 //   headroomFactor  → protects a model that is nearly out of its free quota
 //   rateLimitFactor → demotes a model that is currently throwing 429s
 //
-// Reliability is drawn from a Beta posterior (Thompson sampling) so exploration
-// is automatic and proportional to uncertainty — a model is never permanently
-// frozen out after a couple of failures. Speed and intelligence are
-// deterministic. The result stays in a bounded, interpretable range and no term
-// needs a manual cap to "still beat a 0%-success model".
+// Success rate (`reliability` key kept for API/DB compatibility) is drawn from
+// a Beta posterior (Thompson sampling) so exploration is automatic and
+// proportional to uncertainty. Intelligence comes from the hardcoded Artificial
+// Analysis Intelligence Index (0–100, unrated = 0 floor).
 
 export interface RoutingWeights {
   reliability: number;
-  speed: number;
   intelligence: number;
 }
 
 // Strategy is either the legacy manual chain ('priority'), one of the bandit
-// presets, 'custom' (a user-tuned weight vector persisted in settings — see
-// router.ts) or 'decision' (#1354: a decision model picks one of the four
-// presets per request — see services/routing-decision.ts). Each resolves to a
-// weight vector — the engine is identical.
-export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom' | 'decision';
+// presets, 'success-based' (pure live success-rate ranking that updates through
+// usage), 'custom' (a user-tuned weight vector persisted in settings — see
+// router.ts) or 'decision' (#1354: a decision model picks one of the presets
+// per request — see services/routing-decision.ts). Each resolves to a weight
+// vector — the engine is identical.
+export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'reliable' | 'success-based' | 'custom' | 'decision';
+
+/** Pure live success-rate weights used by the 'success-based' routing mode. */
+export const SUCCESS_BASED_WEIGHTS: RoutingWeights = { reliability: 1, intelligence: 0 };
 
 /** The presets a decision model may choose between, per request. */
-export type PresetStrategy = 'balanced' | 'smartest' | 'fastest' | 'reliable';
+export type PresetStrategy = 'balanced' | 'smartest' | 'reliable';
 
 // How the router picks BETWEEN several keys of one platform, once a model has
 // been chosen. Deliberately not a RoutingStrategy: model ranking and key
 // selection are independent choices, and folding this into the strategy enum
 // would mean switching key policy also switches (or disables) the model bandit.
-// 'auto' is the historical behaviour — per-key bandit score, else round-robin.
-// 'least-remaining' additionally ranks by observed remaining quota (#919).
-// 'round-robin' rotates strictly evenly across configured keys (#2022).
 export type KeySelectionStrategy = 'auto' | 'least-remaining' | 'round-robin';
 
 export const BANDIT_PRESETS: Record<PresetStrategy, RoutingWeights> = {
-  // Reliability leads; speed and intelligence split the rest evenly.
-  balanced: { reliability: 0.5, speed: 0.25, intelligence: 0.25 },
-  // Intelligence leads, but reliability still carries real weight so a smart
-  // model that keeps failing doesn't win.
-  smartest: { reliability: 0.35, speed: 0.1, intelligence: 0.55 },
-  // Speed leads; reliability keeps a fast-but-broken model from winning.
-  fastest: { reliability: 0.35, speed: 0.55, intelligence: 0.1 },
-  // Reliability dominates — for clients that just want it to work.
-  reliable: { reliability: 0.7, speed: 0.15, intelligence: 0.15 },
+  // Equal blend of live success rate and Artificial Analysis Intelligence Index.
+  balanced: { reliability: 0.5, intelligence: 0.5 },
+  // Intelligence leads, but success rate keeps broken models from winning.
+  smartest: { reliability: 0.35, intelligence: 0.65 },
+  // Success rate dominates — for clients that just want it to work.
+  reliable: { reliability: 0.75, intelligence: 0.25 },
 };
 
 // Analytics-driven routing is on by default ('balanced'). Operators who want the
@@ -105,21 +98,10 @@ export const DEFAULT_PEAK_HOURS: PeakHoursConfig = {
 /**
  * Presets exempt from the peak adjustment.
  *
- * `fastest` and `reliable` are the two ends of the speed↔reliability axis, and
- * they are what an operator picks when they have already decided which end they
- * want. Shifting 60% of `fastest`'s 0.55 speed weight would leave it at
- * reliability 0.68 / speed 0.22 — i.e. `fastest` would quietly become a slightly
- * noisy copy of `reliable`, which is a different preset the user could have
- * selected. `reliable` is exempt for the mirror-image reason: it is already the
- * reliability extreme, so there is nothing the adjustment can add, and moving
- * its speed weight only pushes it past the range any preset offers. The
- * adjustment therefore applies only to the mixed presets (`balanced`,
- * `smartest`), where trading some speed weight for reliability stays inside the
- * span the presets already describe. Clamping instead of exempting was the
- * alternative; exempting is chosen because it keeps each preset's identity
- * exactly, rather than making two of them silently converge on a third.
+ * `reliable` and `success-based` already prioritize success rate directly, so
+ * the adjustment applies only to the mixed presets (`balanced`, `smartest`).
  */
-export const PEAK_EXEMPT_STRATEGIES: readonly RoutingStrategy[] = ['fastest', 'reliable'];
+export const PEAK_EXEMPT_STRATEGIES: readonly RoutingStrategy[] = ['reliable', 'success-based'];
 
 /** Whether this strategy opts out of the peak adjustment (see above). */
 export function isPeakExemptStrategy(strategy: RoutingStrategy): boolean {
@@ -187,13 +169,12 @@ export function peakAdjustedWeights(
 ): { weights: RoutingWeights; adjusted: boolean } {
   if (isPeakExemptStrategy(strategy)) return { weights: base, adjusted: false };
   if (!isPeakHours(config, now)) return { weights: base, adjusted: false };
-  const shift = base.speed * PEAK_SPEED_TO_RELIABILITY;
+  const shift = base.intelligence * PEAK_SPEED_TO_RELIABILITY * 0.5;
   if (shift <= 0) return { weights: base, adjusted: false };
   return {
     weights: {
       reliability: base.reliability + shift,
-      speed: base.speed - shift,
-      intelligence: base.intelligence,
+      intelligence: base.intelligence - shift,
     },
     adjusted: true,
   };
@@ -232,16 +213,13 @@ export function taskAdjustedWeights(
   share = TASK_WEIGHT_SHARE,
 ): { weights: RoutingWeights; adjusted: boolean } {
   if (isTaskExemptStrategy(strategy)) return { weights: base, adjusted: false };
-  // share 0 disables the bias entirely — an operator-set value of 0 means "keep
-  // the preset weights for this task type".
   if (share <= 0) return { weights: base, adjusted: false };
   if (task === 'code') {
-    const shift = base.speed * share;
+    const shift = base.reliability * share * 0.5;
     if (shift <= 0) return { weights: base, adjusted: false };
     return {
       weights: {
-        reliability: base.reliability,
-        speed: base.speed - shift,
+        reliability: base.reliability - shift,
         intelligence: base.intelligence + shift,
       },
       adjusted: true,
@@ -251,8 +229,7 @@ export function taskAdjustedWeights(
   if (shift <= 0) return { weights: base, adjusted: false };
   return {
     weights: {
-      reliability: base.reliability,
-      speed: base.speed + shift,
+      reliability: base.reliability + shift,
       intelligence: base.intelligence - shift,
     },
     adjusted: true,
@@ -297,69 +274,8 @@ export function expectedReliability(
   return alpha / (alpha + beta);
 }
 
-// ── Speed (throughput + TTFB blended into one [0,1] axis) ───────────────────
-// Throughput uses a saturating curve so one very fast tiny model can't make a
-// perfectly-fine larger model look "slow" (the global-max-normalization bug in
-// the fork). TTFB is a simple linear ramp from "instant" to "painfully slow".
-export const SPEED_SCALE_TOK_S = 60;   // tok/s at which throughput ≈ 0.63
-export const TTFB_BEST_MS = 300;       // ≤ this → full latency credit
-export const TTFB_WORST_MS = 5000;     // ≥ this → zero latency credit
-const THROUGHPUT_WEIGHT = 0.6;         // within the speed axis
-const TTFB_WEIGHT = 0.4;
-// Optimistic prior so unmeasured models still get explored on the speed axis.
-export const SPEED_PRIOR = 0.6;
-
-function throughputScore(tokPerSec: number): number {
-  if (tokPerSec <= 0) return 0;
-  return 1 - Math.exp(-tokPerSec / SPEED_SCALE_TOK_S);
-}
-
-function ttfbScore(ttfbMs: number): number {
-  if (ttfbMs <= TTFB_BEST_MS) return 1;
-  if (ttfbMs >= TTFB_WORST_MS) return 0;
-  return 1 - (ttfbMs - TTFB_BEST_MS) / (TTFB_WORST_MS - TTFB_BEST_MS);
-}
-
-/**
- * Blend throughput and TTFB into a single [0,1] speed score.
- * `tokPerSec <= 0` means no successful samples → return the exploration prior.
- * `ttfbMs === null` means we have throughput but no first-byte timing → fall
- * back to throughput alone rather than guessing latency.
- */
-export function speedScore(tokPerSec: number, ttfbMs: number | null): number {
-  if (tokPerSec <= 0 && ttfbMs === null) return SPEED_PRIOR;
-  const tp = throughputScore(tokPerSec);
-  if (ttfbMs === null) return tp;
-  if (tokPerSec <= 0) return ttfbScore(ttfbMs);
-  return THROUGHPUT_WEIGHT * tp + TTFB_WEIGHT * ttfbScore(ttfbMs);
-}
-
-// ── Speed: what a timeout costs (#619) ──────────────────────────────────────
-// A request that times out IS the model being slow — the reporter's exact
-// complaint: a relay model that hangs on half its calls loses reliability but
-// used to keep a pristine speed number, because the analytics query fed the
-// speed axis from `status = 'success'` rows ONLY. So a timeout now contributes
-// to the speed window as what it actually was: its wall-clock latency with ZERO
-// output tokens (dragging throughput down) and that same latency as its
-// first-byte time (which lands past TTFB_WORST_MS, i.e. no latency credit).
-//
-// Capped, because `latency_ms` on a timed-out row is unbounded — a provider
-// that holds a socket open for twenty minutes, or a per-platform
-// PROVIDER_TIMEOUT override in the hundreds of seconds, would otherwise let a
-// single hang dominate the whole 7-day window and flatten the axis for every
-// model on that platform. Two minutes is above the built-in per-attempt HTTP
-// deadline and the 90s stream-stall watchdog, so a normal timeout is counted in
-// full and only genuine outliers are clipped.
+// ── Legacy speed helpers (retained only for older unit tests) ───────────────
 export const TIMEOUT_LATENCY_CAP_MS = 120_000;
-
-// ── Observed speed rank ─────────────────────────────────────────────────────
-// `models.speed_rank` is the catalog's hand-assigned "how fast is this model"
-// ordering (1 = fastest; the shipped catalog spans 1..11) and it drives the
-// dashboard's sort-by-speed preset. Until now nothing ever wrote it at runtime,
-// so it stayed frozen at whatever the seed said no matter how the model
-// actually behaved (#619). observedSpeedRank projects the live [0,1] speed axis
-// back onto that same low-is-fast scale so an observed rank is directly
-// comparable with a catalog one.
 export const OBSERVED_SPEED_RANK_BEST = 1;
 export const OBSERVED_SPEED_RANK_WORST = 10;
 
@@ -521,8 +437,7 @@ export function sampleBeta(alpha: number, beta: number): number {
 // ── The combined score ──────────────────────────────────────────────────────
 export interface ScoreInputs {
   reliability: number;   // [0,1] — sampled (routing) or expected (display)
-  speed: number;         // [0,1]
-  intelligence: number;  // [0,1]
+  intelligence: number;  // [0,1] — Artificial Analysis Intelligence Index / 100 (unrated = 0)
   headroom: number;      // [floor,1] multiplier
   rateLimit: number;     // [floor,1] multiplier
 }
@@ -533,10 +448,9 @@ export interface ScoreInputs {
  * base never escapes [0,1].
  */
 export function combineScore(inputs: ScoreInputs, weights: RoutingWeights): number {
-  const wSum = weights.reliability + weights.speed + weights.intelligence || 1;
+  const wSum = weights.reliability + weights.intelligence || 1;
   const base =
     (weights.reliability * inputs.reliability +
-      weights.speed * inputs.speed +
       weights.intelligence * inputs.intelligence) / wSum;
   return base * inputs.headroom * inputs.rateLimit;
 }

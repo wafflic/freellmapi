@@ -9,7 +9,6 @@ import type { RoutingWeights } from '@/lib/routing'
 // `tKey` is the i18n suffix under `strategies.weight*`.
 const WEIGHT_AXES: { key: keyof RoutingWeights; tKey: string; color: string }[] = [
   { key: 'reliability', tKey: 'weightReliability', color: '#22c55e' },
-  { key: 'speed', tKey: 'weightSpeed', color: '#3b82f6' },
   { key: 'intelligence', tKey: 'weightIntelligence', color: '#a855f7' },
 ]
 
@@ -29,10 +28,9 @@ export function CustomWeightsPopover({ saved, onSave, saving }: {
   // leave `saved` undefined; never let that white-screen the whole page. Fall
   // back to an even split.
   function fromSaved(w?: RoutingWeights): RoutingWeights {
-    const safe = w ?? { reliability: 1 / 3, speed: 1 / 3, intelligence: 1 / 3 }
+    const safe = w ?? { reliability: 0.5, intelligence: 0.5 }
     return {
       reliability: Math.round(safe.reliability * 100),
-      speed: Math.round(safe.speed * 100),
       intelligence: Math.round(safe.intelligence * 100),
     }
   }
@@ -46,13 +44,12 @@ export function CustomWeightsPopover({ saved, onSave, saving }: {
     if (sum <= 0) return
     onSave({
       reliability: values.reliability / 100,
-      speed: values.speed / 100,
       intelligence: values.intelligence / 100,
     })
     setDirty(false)
   }
 
-  const sum = values.reliability + values.speed + values.intelligence
+  const sum = values.reliability + values.intelligence
 
   return (
     <Popover onOpenChange={open => { if (open) { setValues(fromSaved(saved)); setDirty(false) } }}>

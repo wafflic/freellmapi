@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
-  BANDIT_PRESETS, combineScore, speedScore, intelligenceScore, intelligenceComposite,
+  BANDIT_PRESETS, combineScore, intelligenceScore, intelligenceComposite,
   headroomFactor, rateWindowHeadroomFactor, rateLimitFactor, sampleBeta, reliabilityPosterior,
-  expectedReliability, SPEED_PRIOR, HEADROOM_FLOOR,
+  expectedReliability, HEADROOM_FLOOR,
   isPeakHours, peakAdjustedWeights, hourInTimezone, isValidPeakHour, isValidTimezone,
   isPeakExemptStrategy, DEFAULT_PEAK_HOURS, PEAK_SPEED_TO_RELIABILITY,
   taskAdjustedWeights, isTaskExemptStrategy, TASK_WEIGHT_SHARE,
@@ -40,32 +40,6 @@ describe('scoring: reliability posterior', () => {
     expect(mostlyLocal).toBeGreaterThan(0.98);
     // No community prior → pure uniform prior on an unseen model.
     expect(expectedReliability(0, 0)).toBeCloseTo(0.5, 5);
-  });
-});
-
-describe('scoring: speed axis', () => {
-  it('returns the exploration prior when there is no data at all', () => {
-    expect(speedScore(0, null)).toBe(SPEED_PRIOR);
-  });
-
-  it('is bounded in [0,1] and monotonic in throughput', () => {
-    const a = speedScore(10, null);
-    const b = speedScore(50, null);
-    const c = speedScore(200, null);
-    expect(a).toBeGreaterThanOrEqual(0);
-    expect(c).toBeLessThanOrEqual(1);
-    expect(a).toBeLessThan(b);
-    expect(b).toBeLessThan(c);
-  });
-
-  it('a fast TTFB raises the score versus a slow one at equal throughput', () => {
-    const fast = speedScore(80, 200);
-    const slow = speedScore(80, 6000);
-    expect(fast).toBeGreaterThan(slow);
-  });
-
-  it('falls back to throughput-only when TTFB is unknown', () => {
-    expect(speedScore(80, null)).toBeGreaterThan(0);
   });
 });
 
@@ -188,29 +162,29 @@ describe('scoring: guardrails', () => {
 });
 
 describe('scoring: combineScore', () => {
-  const perfect = { reliability: 1, speed: 1, intelligence: 1, headroom: 1, rateLimit: 1 };
+  const perfect = { reliability: 1, intelligence: 1, headroom: 1, rateLimit: 1 };
 
   it('stays within [0,1] for in-range inputs', () => {
     expect(combineScore(perfect, BANDIT_PRESETS.balanced)).toBeLessThanOrEqual(1);
-    expect(combineScore({ reliability: 0, speed: 0, intelligence: 0, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced)).toBe(0);
+    expect(combineScore({ reliability: 0, intelligence: 0, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced)).toBe(0);
   });
 
-  it('a 100%-reliable slow model beats a 0%-reliable fast one under balanced — no hand-cap needed', () => {
-    const reliable = combineScore({ reliability: 1, speed: 0.1, intelligence: 0.5, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced);
-    const flaky = combineScore({ reliability: 0, speed: 1, intelligence: 0.5, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced);
+  it('a 100%-reliable model beats a 0%-reliable one under balanced — no hand-cap needed', () => {
+    const reliable = combineScore({ reliability: 1, intelligence: 0.5, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced);
+    const flaky = combineScore({ reliability: 0, intelligence: 0.5, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.balanced);
     expect(reliable).toBeGreaterThan(flaky);
   });
 
-  it('the smartest preset ranks a high-intelligence model above a fast one', () => {
-    const smart = combineScore({ reliability: 0.8, speed: 0.2, intelligence: 1, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.smartest);
-    const fast = combineScore({ reliability: 0.8, speed: 1, intelligence: 0.2, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.smartest);
-    expect(smart).toBeGreaterThan(fast);
+  it('the smartest preset ranks a high-intelligence model above a low-intelligence one', () => {
+    const smart = combineScore({ reliability: 0.8, intelligence: 1, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.smartest);
+    const low = combineScore({ reliability: 0.8, intelligence: 0.2, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.smartest);
+    expect(smart).toBeGreaterThan(low);
   });
 
-  it('the fastest preset flips that ordering', () => {
-    const smart = combineScore({ reliability: 0.8, speed: 0.2, intelligence: 1, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.fastest);
-    const fast = combineScore({ reliability: 0.8, speed: 1, intelligence: 0.2, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.fastest);
-    expect(fast).toBeGreaterThan(smart);
+  it('the reliable preset weights success rate higher than smartest', () => {
+    const highSr = combineScore({ reliability: 1, intelligence: 0.2, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.reliable);
+    const highInt = combineScore({ reliability: 0.2, intelligence: 1, headroom: 1, rateLimit: 1 }, BANDIT_PRESETS.reliable);
+    expect(highSr).toBeGreaterThan(highInt);
   });
 
   it('guardrails multiply the base down', () => {
@@ -221,7 +195,7 @@ describe('scoring: combineScore', () => {
 
   it('every preset weight vector sums to 1', () => {
     for (const w of Object.values(BANDIT_PRESETS)) {
-      expect(w.reliability + w.speed + w.intelligence).toBeCloseTo(1, 5);
+      expect(w.reliability + w.intelligence).toBeCloseTo(1, 5);
     }
   });
 });
@@ -312,15 +286,14 @@ describe('scoring: time-of-day dynamic ranking (#760)', () => {
     }
   });
 
-  it('shifts speed→reliability inside the window, intelligence untouched', () => {
-    const base = BANDIT_PRESETS.balanced; // { reliability: 0.5, speed: 0.25, intelligence: 0.25 }
+  it('shifts intelligence→reliability inside the window', () => {
+    const base = BANDIT_PRESETS.balanced;
     const { weights, adjusted } = peakAdjustedWeights(base, 'balanced', cfg(), new Date('2026-08-18T20:00:00Z'));
-    const shift = base.speed * PEAK_SPEED_TO_RELIABILITY;
+    const shift = base.intelligence * PEAK_SPEED_TO_RELIABILITY * 0.5;
     expect(adjusted).toBe(true);
     expect(weights.reliability).toBeCloseTo(base.reliability + shift, 5);
-    expect(weights.speed).toBeCloseTo(base.speed - shift, 5);
-    expect(weights.intelligence).toBe(base.intelligence);
-    expect(weights.reliability + weights.speed + weights.intelligence).toBeCloseTo(1, 5);
+    expect(weights.intelligence).toBeCloseTo(base.intelligence - shift, 5);
+    expect(weights.reliability + weights.intelligence).toBeCloseTo(1, 5);
   });
 
   it('leaves weights alone outside the window', () => {
@@ -330,14 +303,14 @@ describe('scoring: time-of-day dynamic ranking (#760)', () => {
     expect(out.adjusted).toBe(false);
   });
 
-  it('exempts fastest and reliable so no preset turns into another', () => {
+  it('exempts reliable and success-based so no preset turns into another', () => {
     const inWindow = new Date('2026-08-18T20:00:00Z');
-    for (const strategy of ['fastest', 'reliable'] as const) {
+    for (const strategy of ['reliable', 'success-based'] as const) {
       expect(isPeakExemptStrategy(strategy)).toBe(true);
-      const out = peakAdjustedWeights(BANDIT_PRESETS[strategy], strategy, cfg(), inWindow);
-      expect(out.weights).toEqual(BANDIT_PRESETS[strategy]);
-      expect(out.adjusted).toBe(false);
     }
+    const out = peakAdjustedWeights(BANDIT_PRESETS.reliable, 'reliable', cfg(), inWindow);
+    expect(out.weights).toEqual(BANDIT_PRESETS.reliable);
+    expect(out.adjusted).toBe(false);
     for (const strategy of ['balanced', 'smartest'] as const) {
       expect(isPeakExemptStrategy(strategy)).toBe(false);
       expect(peakAdjustedWeights(BANDIT_PRESETS[strategy], strategy, cfg(), inWindow).adjusted).toBe(true);
@@ -348,11 +321,9 @@ describe('scoring: time-of-day dynamic ranking (#760)', () => {
     const inWindow = new Date('2026-08-18T20:00:00Z');
     for (const strategy of ['balanced', 'smartest'] as const) {
       const { weights } = peakAdjustedWeights(BANDIT_PRESETS[strategy], strategy, cfg(), inWindow);
-      expect(weights.speed).toBeGreaterThanOrEqual(0);
-      // The whole point of exempting the extremes: an adjusted mixed preset
-      // must not end up more reliability-heavy than `reliable` itself.
+      expect(weights.intelligence).toBeGreaterThanOrEqual(0);
       expect(weights.reliability).toBeLessThanOrEqual(BANDIT_PRESETS.reliable.reliability);
-      expect(weights.reliability + weights.speed + weights.intelligence).toBeCloseTo(1, 5);
+      expect(weights.reliability + weights.intelligence).toBeCloseTo(1, 5);
     }
   });
 
@@ -371,31 +342,29 @@ describe('scoring: time-of-day dynamic ranking (#760)', () => {
 });
 
 describe('scoring: task-type weight bias (#1127)', () => {
-  it('moves speed onto intelligence for a code turn, and back for a chat turn', () => {
+  it('shifts reliability onto intelligence for code turns, and back for chat turns', () => {
     const base = BANDIT_PRESETS.balanced;
     const code = taskAdjustedWeights(base, 'code', 'balanced');
     expect(code.adjusted).toBe(true);
-    expect(code.weights.intelligence).toBeCloseTo(base.intelligence + base.speed * TASK_WEIGHT_SHARE, 5);
-    expect(code.weights.speed).toBeCloseTo(base.speed - base.speed * TASK_WEIGHT_SHARE, 5);
-    expect(code.weights.reliability).toBe(base.reliability);
-    expect(code.weights.reliability + code.weights.speed + code.weights.intelligence).toBeCloseTo(1, 5);
+    expect(code.weights.intelligence).toBeCloseTo(base.intelligence + base.reliability * TASK_WEIGHT_SHARE * 0.5, 5);
+    expect(code.weights.reliability).toBeCloseTo(base.reliability - base.reliability * TASK_WEIGHT_SHARE * 0.5, 5);
+    expect(code.weights.reliability + code.weights.intelligence).toBeCloseTo(1, 5);
 
     const chat = taskAdjustedWeights(base, 'chat', 'balanced');
     expect(chat.adjusted).toBe(true);
-    expect(chat.weights.speed).toBeCloseTo(base.speed + base.intelligence * TASK_WEIGHT_SHARE, 5);
+    expect(chat.weights.reliability).toBeCloseTo(base.reliability + base.intelligence * TASK_WEIGHT_SHARE, 5);
     expect(chat.weights.intelligence).toBeCloseTo(base.intelligence - base.intelligence * TASK_WEIGHT_SHARE, 5);
-    expect(chat.weights.reliability + chat.weights.speed + chat.weights.intelligence).toBeCloseTo(1, 5);
+    expect(chat.weights.reliability + chat.weights.intelligence).toBeCloseTo(1, 5);
   });
 
-  it('exempts fastest, reliable and custom', () => {
-    // fastest/reliable are the ends of the axis the operator already picked;
-    // custom is the vector they set by hand. A per-request header must not
-    // rewrite any of the three.
-    for (const strategy of ['fastest', 'reliable', 'custom'] as const) {
+  it('exempts reliable, success-based and custom', () => {
+    for (const strategy of ['reliable', 'success-based', 'custom'] as const) {
       expect(isTaskExemptStrategy(strategy)).toBe(true);
       const base = strategy === 'custom'
-        ? { reliability: 0.2, speed: 0.5, intelligence: 0.3 }
-        : BANDIT_PRESETS[strategy];
+        ? { reliability: 0.2, intelligence: 0.8 }
+        : strategy === 'success-based'
+          ? { reliability: 1, intelligence: 0 }
+          : BANDIT_PRESETS[strategy];
       for (const task of ['code', 'chat'] as const) {
         const out = taskAdjustedWeights(base, task, strategy);
         expect(out.weights).toEqual(base);
@@ -409,9 +378,9 @@ describe('scoring: task-type weight bias (#1127)', () => {
   });
 
   it('is a no-op when the axis it would move is already zero', () => {
-    const noSpeed = { reliability: 0.5, speed: 0, intelligence: 0.5 };
-    expect(taskAdjustedWeights(noSpeed, 'code', 'balanced')).toEqual({ weights: noSpeed, adjusted: false });
-    const noIntel = { reliability: 0.5, speed: 0.5, intelligence: 0 };
+    const noRel = { reliability: 0, intelligence: 1 };
+    expect(taskAdjustedWeights(noRel, 'code', 'balanced')).toEqual({ weights: noRel, adjusted: false });
+    const noIntel = { reliability: 1, intelligence: 0 };
     expect(taskAdjustedWeights(noIntel, 'chat', 'balanced')).toEqual({ weights: noIntel, adjusted: false });
   });
 });

@@ -15,7 +15,6 @@ const AUTO = 'auto'
 // `tKey` is the label suffix under `strategies.*`.
 const PICKS: { key: keyof DecisionRoutingStatus['counts']; tKey: string }[] = [
   { key: 'smartest', tKey: 'smartest' },
-  { key: 'fastest', tKey: 'fastest' },
   { key: 'balanced', tKey: 'balanced' },
   { key: 'reliable', tKey: 'reliable' },
 ]

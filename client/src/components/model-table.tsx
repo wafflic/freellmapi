@@ -30,15 +30,15 @@ import {
 // Models page and the per-model detail page share one module.
 
 // A 0..1 value as a thin horizontal bar with the number beside it.
-export function AxisBar({ value, color }: { value: number | undefined; color: string }) {
+export function AxisBar({ value, color, prefix }: { value: number | undefined; color: string; prefix?: string }) {
   const v = value ?? 0
   return (
     <div className="flex items-center gap-1.5">
       <div className="h-1.5 w-12 rounded-full bg-muted overflow-hidden">
         <div className="h-full rounded-full" style={{ width: `${Math.round(v * 100)}%`, backgroundColor: color }} />
       </div>
-      <span className="font-mono text-[11px] text-muted-foreground tabular-nums w-7 text-right">
-        {value === undefined ? '–' : Math.round(v * 100)}
+      <span className="font-mono text-[11px] text-muted-foreground tabular-nums min-w-7 text-right whitespace-nowrap">
+        {value === undefined ? '–' : `${prefix ?? ''}${Math.round(v * 100)}`}
       </span>
     </div>
   )
@@ -117,14 +117,11 @@ export function ModelTableHead({ sort, onToggleSort }: {
         <th className="py-2 pl-3 pr-1 w-6"></th>
         <th className="py-2 pr-2 w-6 text-center font-medium">#</th>
         <th className="py-2 pr-3 font-medium">{t('models.columnModel')}</th>
-        <th className="py-2 pr-3 font-medium">
-          <span className="inline-flex items-center gap-1"><span className="size-2 rounded-sm" style={{ background: '#22c55e' }} />{t('strategies.weightReliability')}</span>
+        <th className="py-2 pr-4 font-medium whitespace-nowrap">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span className="size-2 shrink-0 rounded-sm" style={{ background: '#22c55e' }} />{t('strategies.weightReliability')}</span>
         </th>
-        <th className="py-2 pr-3 font-medium">
-          <span className="inline-flex items-center gap-1"><span className="size-2 rounded-sm" style={{ background: '#3b82f6' }} />{t('strategies.weightSpeed')}</span>
-        </th>
-        <th className="py-2 pr-3 font-medium">
-          <span className="inline-flex items-center gap-1"><span className="size-2 rounded-sm" style={{ background: '#a855f7' }} />{t('strategies.weightIntelligence')}</span>
+        <th className="py-2 pr-4 font-medium whitespace-nowrap">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap"><span className="size-2 shrink-0 rounded-sm" style={{ background: '#a855f7' }} />{t('strategies.weightIntelligence')}</span>
         </th>
         <th className="py-2 pr-3 font-medium">
           <Tooltip text={t('strategies.guardrailsTooltip')}>
@@ -294,8 +291,17 @@ export function RowContent({
           state instead of prior-valued bars (#580). Intelligence is catalog
           metadata and stays. */}
       <td className="py-2 pr-3 align-middle">{row.totalRequests === 0 ? <AxisNoData /> : <AxisBar value={row.reliability} color="#22c55e" />}</td>
-      <td className="py-2 pr-3 align-middle">{row.totalRequests === 0 ? <AxisNoData /> : <AxisBar value={row.speed} color="#3b82f6" />}</td>
-      <td className="py-2 pr-3 align-middle"><AxisBar value={row.intelligence} color="#a855f7" /></td>
+      <td className="py-2 pr-3 align-middle">
+        {row.intelligenceSource === 'estimated' ? (
+          <Tooltip text="Estimated from model size tier (no published Artificial Analysis score yet)">
+            <div className="cursor-help">
+              <AxisBar value={row.intelligence} color="#f59e0b" prefix="~" />
+            </div>
+          </Tooltip>
+        ) : (
+          <AxisBar value={row.intelligence} color="#a855f7" />
+        )}
+      </td>
       <td className="py-2 pr-3 align-middle font-mono text-[11px] text-muted-foreground tabular-nums">
         {guard < 0.999 ? `×${guard.toFixed(2)}` : '—'}
       </td>
@@ -480,8 +486,17 @@ export function GroupHeaderCells({ group, rank, dragHandle, editableRank, onMove
         </div>
       </td>
       <td className="py-2 pr-3 align-middle">{measured.length === 0 ? <AxisNoData /> : <AxisRangeBar values={measured.map(m => m.reliability)} color="#22c55e" />}</td>
-      <td className="py-2 pr-3 align-middle">{measured.length === 0 ? <AxisNoData /> : <AxisRangeBar values={measured.map(m => m.speed)} color="#3b82f6" />}</td>
-      <td className="py-2 pr-3 align-middle"><AxisRangeBar values={group.members.map(m => m.intelligence)} color="#a855f7" /></td>
+      <td className="py-2 pr-3 align-middle">
+        {group.members.every(m => m.intelligenceSource === 'estimated') ? (
+          <Tooltip text="Estimated from model size tier (no published Artificial Analysis score yet)">
+            <div className="cursor-help">
+              <AxisRangeBar values={group.members.map(m => m.intelligence)} color="#f59e0b" />
+            </div>
+          </Tooltip>
+        ) : (
+          <AxisRangeBar values={group.members.map(m => m.intelligence)} color="#a855f7" />
+        )}
+      </td>
       <td className="py-2 pr-3 align-middle font-mono text-[11px] text-muted-foreground tabular-nums">{guard < 0.999 ? `×${guard.toFixed(2)}` : '—'}</td>
       <td className="py-2 pr-3 align-middle text-right font-mono text-xs font-medium tabular-nums">
         {solo ? (

@@ -84,13 +84,12 @@ function printDistribution(title: string, counts: Map<string, number>, runs: num
 
 function printScores() {
   const { scores } = getRoutingScores();
-  console.log('    model                  rel  spd  int  guard  score');
+  console.log('    model                  rel  int  guard  score');
   for (const s of scores) {
     const guard = s.headroom * s.rateLimit;
     console.log(
       `    ${s.displayName.padEnd(22)} ` +
       `${Math.round(s.reliability * 100).toString().padStart(3)}  ` +
-      `${Math.round(s.speed * 100).toString().padStart(3)}  ` +
       `${Math.round(s.intelligence * 100).toString().padStart(3)}  ` +
       `${guard.toFixed(2).padStart(5)}  ` +
       `${s.score.toFixed(3)}`,
@@ -113,7 +112,7 @@ function main() {
     console.log(`    ${p.name.padEnd(22)} ${p.sizeLabel.padEnd(9)} success ${rate}%  ${tps} tok/s  ${p.ttfbMs}ms ttfb`);
   }
 
-  const strategies: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'fastest', 'reliable'];
+  const strategies: RoutingStrategy[] = ['priority', 'balanced', 'smartest', 'reliable', 'success-based'];
   for (const strat of strategies) {
     setRoutingStrategy(strat);
     refreshStatsCache(getDb(), true);

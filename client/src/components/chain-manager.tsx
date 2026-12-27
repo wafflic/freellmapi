@@ -315,8 +315,8 @@ export function ChainManager() {
                     <option value="priority">{t('chains.strategyPriority')}</option>
                     <option value="balanced">{t('chains.strategyBalanced')}</option>
                     <option value="smartest">{t('chains.strategySmartest')}</option>
-                    <option value="fastest">{t('chains.strategyFastest')}</option>
                     <option value="reliable">{t('chains.strategyReliable')}</option>
+                    <option value="success-based">{t('chains.strategySuccessBased')}</option>
                   </select>
                   <span className="flex-1" />
                   {/* Actions wrap as one group, so a narrow row never strands

@@ -17,7 +17,7 @@ import type { PresetStrategy } from './scoring.js';
 // One decision per user turn: the answer is cached on the text it was asked
 // about, so an agent's tool-call loop inside one turn asks once.
 
-export const DECISION_PRESETS: readonly PresetStrategy[] = ['smartest', 'fastest', 'balanced', 'reliable'];
+export const DECISION_PRESETS: readonly PresetStrategy[] = ['smartest', 'balanced', 'reliable'];
 
 const DECISION_MODEL_KEY = 'routing_decision_model';
 const MIN_PROBABILITY_KEY = 'routing_decision_min_probability';
@@ -40,9 +40,8 @@ const QUESTION = {
     'You route requests for an LLM gateway. Read the request and pick the routing strategy that serves it best. ' +
     'Judge by how hard the request is and what the person needs from the answer, not by its topic.',
   criteria: {
-    smartest: 'Hard or high-stakes: answer quality matters most and waiting a bit longer is fine.',
-    fastest: 'Simple or short: a quick answer matters most and a smaller model will do.',
-    balanced: 'Ordinary request: a sensible mix of quality and speed.',
+    smartest: 'Hard or high-stakes: answer quality matters most and a higher-intelligence model is best.',
+    balanced: 'Ordinary request: a balanced mix of success rate and intelligence.',
     reliable: 'Must work first time: strict formats, structured output or an automated step that cannot be retried by hand.',
   } satisfies Record<PresetStrategy, string>,
 };
@@ -107,7 +106,7 @@ function cachePut(key: string, pick: DecisionPick): void {
 
 export function resetDecisionRoutingCache(): void {
   cache.clear();
-  stats.counts = { smartest: 0, fastest: 0, balanced: 0, reliable: 0 };
+  stats.counts = { smartest: 0, balanced: 0, reliable: 0 };
   stats.fallbacks = {};
   stats.recent = [];
 }
@@ -118,7 +117,7 @@ const stats: {
   counts: Record<PresetStrategy, number>;
   fallbacks: Partial<Record<DecisionPickSource, number>>;
   recent: Array<DecisionPick & { at: number }>;
-} = { counts: { smartest: 0, fastest: 0, balanced: 0, reliable: 0 }, fallbacks: {}, recent: [] };
+} = { counts: { smartest: 0, balanced: 0, reliable: 0 }, fallbacks: {}, recent: [] };
 
 function record(pick: DecisionPick): void {
   stats.counts[pick.strategy]++;

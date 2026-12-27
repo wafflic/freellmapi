@@ -61,8 +61,8 @@ const STRATEGIES: { key: RoutingStrategy; tKey: string }[] = [
   { key: 'priority', tKey: 'manual' },
   { key: 'balanced', tKey: 'balanced' },
   { key: 'smartest', tKey: 'smartest' },
-  { key: 'fastest', tKey: 'fastest' },
   { key: 'reliable', tKey: 'reliable' },
+  { key: 'success-based', tKey: 'successBased' },
   { key: 'custom', tKey: 'custom' },
   { key: 'decision', tKey: 'decision' },
 ]
@@ -432,7 +432,6 @@ export default function FallbackPage() {
               <span className="text-xs text-muted-foreground tabular-nums">
                 {t('strategies.weightsSummary', {
                   reliability: Math.round(routing.weights.reliability * 100),
-                  speed: Math.round(routing.weights.speed * 100),
                   intelligence: Math.round(routing.weights.intelligence * 100),
                 })}
                 {/* These numbers are not the preset's while the peak-hours

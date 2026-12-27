@@ -62,7 +62,7 @@ export interface FallbackEntry {
   groupLabel?: string
 }
 
-export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom' | 'decision'
+export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'reliable' | 'success-based' | 'custom' | 'decision'
 
 /** The 'decision' strategy's settings and since-restart picks (#1354): a
  *  decision model picks one of four presets per request, Balanced when unsure. */
@@ -75,7 +75,7 @@ export interface DecisionRoutingStatus {
   hasModels: boolean
   /** Providers whose key would make Decision routing ready, in priority order. */
   keyPlatforms: string[]
-  counts: { smartest: number; fastest: number; balanced: number; reliable: number }
+  counts: { smartest: number; balanced: number; reliable: number }
   fallbacks: Partial<Record<'low_confidence' | 'timeout' | 'unavailable' | 'error', number>>
 }
 
@@ -84,19 +84,18 @@ export interface DecisionRoutingStatus {
 // two are independent knobs and the Fallback page sets them side by side.
 export type KeySelectionStrategy = 'auto' | 'least-remaining' | 'round-robin'
 
-export type RoutingWeights = { reliability: number; speed: number; intelligence: number }
+export type RoutingWeights = { reliability: number; intelligence: number }
 
-/** Presets the peak-hours adjustment (#760) leaves alone: they already sit at
- *  the two ends of the speed↔reliability axis, so reweighting them would make
- *  one preset behave like another the user could have picked. Kept in sync with
- *  PEAK_EXEMPT_STRATEGIES in server/src/services/scoring.ts. */
-export const PEAK_EXEMPT_STRATEGIES: RoutingStrategy[] = ['fastest', 'reliable']
+export const PEAK_EXEMPT_STRATEGIES: RoutingStrategy[] = ['reliable', 'success-based']
+
+export type IntelligenceSource = 'api' | 'seed' | 'estimated'
 
 export interface RoutingScore {
   modelDbId: number
   reliability: number
-  speed: number
   intelligence: number
+  intelligenceIndex?: number | null
+  intelligenceSource?: IntelligenceSource
   headroom: number
   rateLimit: number
   score: number

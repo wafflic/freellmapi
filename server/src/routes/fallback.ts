@@ -62,12 +62,11 @@ fallbackRouter.delete('/penalty-inspector', (_req: Request, res: Response) => {
 const routingSchema = z.object({
   // Optional (#2400): a PUT changes only the fields it carries, so a body with
   // just `cooldownCeilingMs` must not need the strategy too.
-  strategy: z.enum(['priority', 'balanced', 'smartest', 'fastest', 'reliable', 'custom', 'decision']).optional(),
+  strategy: z.enum(['priority', 'balanced', 'smartest', 'reliable', 'success-based', 'custom', 'decision']).optional(),
   // Only meaningful with strategy 'custom': the user's weight vector. Any
   // non-negative vector is accepted; setCustomWeights renormalizes to sum 1.
   weights: z.object({
     reliability: z.number().nonnegative(),
-    speed: z.number().nonnegative(),
     intelligence: z.number().nonnegative(),
   }).optional(),
   // Exploration toggle: give unmeasured models a guaranteed chance to be tried.
