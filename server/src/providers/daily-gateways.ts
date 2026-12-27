@@ -21,6 +21,8 @@ export const embeddingWidths = {
 const chatModels: Record<Gateway, ReadonlySet<string>> = {
   kado: new Set(['kado']),
   munito: new Set([
+    'deepseek-ai/deepseek-v4.1-flash-1214',
+    'qwen/qwen4-35b-a3b',
     'deepseek-ai/deepseek-v4.1-flash-1017',
     'zai-org/glm-5.3-flash',
     'deepseek-ai/deepseek-v4-flash',
@@ -119,7 +121,7 @@ export class DailyGateway extends OpenAICompatProvider {
     if (!this.supportsKeyValidation) throw new Error(this.name+' model discovery is public; validate with a real request');
     return super.validateKey(key, ctx);
   }
-  protected override requestIdentity(options?: CompletionOptions): Record<string, string> {
+  protected override requestIdentity(options?: CompletionOptions): Record<string, unknown> {
     if (this.gateway !== 'kado') return {};
     if (!options?.kadoSubject || !/^[a-f0-9]{64}$/.test(options.kadoSubject)) {
       throw providerRequestError('Kado requires explicitly selected, authenticated interactive chat', 'model');
